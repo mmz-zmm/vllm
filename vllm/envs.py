@@ -246,6 +246,10 @@ if TYPE_CHECKING:
     VLLM_ELASTIC_EP_DRAIN_REQUESTS: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = False
     VLLM_NIXL_EP_MAX_NUM_RANKS: int = 32
+    # UVM (Unified Virtual Memory) settings
+    VLLM_USE_UVM: bool = False
+    VLLM_UVM_PREFETCH: bool = False
+    VLLM_UVM_VERBOSE: bool = False
 
 
 def get_default_cache_root():
@@ -1639,6 +1643,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NIXL_EP_MAX_NUM_RANKS": lambda: int(
         os.getenv("VLLM_NIXL_EP_MAX_NUM_RANKS", "32")
     ),
+
+    # UVM (Unified Virtual Memory) settings
+    # Enable CUDA UVM allocator for memory oversubscription
+    # WARNING: UVM has significant performance overhead and is NOT recommended
+    # for production use. It's useful for testing large models on smaller GPUs.
+    "VLLM_USE_UVM":
+    lambda: os.environ.get("VLLM_USE_UVM", "0").lower() in ("1", "true", "yes"),
+
+    # Enable prefetching for UVM allocations (can improve performance but
+    # uses more GPU memory)
+    "VLLM_UVM_PREFETCH":
+    lambda: os.environ.get("VLLM_UVM_PREFETCH", "0").lower() in
+    ("1", "true", "yes"),
+
+    # Enable verbose logging for UVM allocations (logs large allocations)
+    "VLLM_UVM_VERBOSE":
+    lambda: os.environ.get("VLLM_UVM_VERBOSE", "0").lower() in
+    ("1", "true", "yes"),
 }
 
 

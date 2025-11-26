@@ -97,10 +97,28 @@ class MemorySnapshot:
         # After `torch.accelerator.reset_peak_memory_stats()`,
         # `torch.accelerator.memory_reserved()` will keep growing, and only shrink
         # when we call `torch.accelerator.empty_cache()` or OOM happens.
-        self.torch_peak = torch.accelerator.memory_stats(device).get(
-            "allocated_bytes.all.peak", 0
-        )
 
+        # Check if UVM allocator is enabled - if so, use UVM stats instead
+        # of PyTorch stats (which don't work with CUDAPluggableAllocator)
+        uvm_stats = self._get_uvm_stats()
+        if uvm_stats is not None:
+            self.torch_peak = uvm_stats.get('peak_bytes', 0)
+            self.free_memory, self.total_memory = torch.cuda.mem_get_info()
+            self.cuda_memory = uvm_stats.get('allocated_bytes', 0)
+            self.torch_memory = self.cuda_memory
+            self.non_torch_memory = 0
+            self.timestamp = time.time()
+            return
+
+        try:
+            self.torch_peak = torch.accelerator.memory_stats(device).get(
+                "allocated_bytes.all.peak", 0
+            )
+        except RuntimeError:
+            # CUDAPluggableAllocator (e.g., UVM) doesn't support memory_stats
+            # Use 0 as fallback
+            self.torch_peak = 0
+        
         self.free_memory, self.total_memory = current_platform.mem_get_info(device)
         shared_sysmem_device_mem_sms = ((8, 7), (11, 0), (12, 1))  # Orin, Thor, Spark
         if (
@@ -126,10 +144,25 @@ class MemorySnapshot:
         # torch.accelerator.memory_reserved() is how many bytes
         # PyTorch gets from cuda (by calling cudaMalloc, etc.)
         # this is used to measure the non-torch memory usage
-        self.torch_memory = torch.accelerator.memory_reserved(device)
+        try:
+            self.torch_memory = torch.accelerator.memory_reserved(device)
+        except RuntimeError:
+            # CUDAPluggableAllocator may not support this
+            self.torch_memory = 0
 
         self.non_torch_memory = self.cuda_memory - self.torch_memory
         self.timestamp = time.time()
+
+    @staticmethod
+    def _get_uvm_stats():
+        """Get UVM stats if UVM allocator is enabled, otherwise return None."""
+        try:
+            from vllm.device_allocator.uvm import is_uvm_enabled, get_uvm_stats
+            if is_uvm_enabled():
+                return get_uvm_stats()
+        except ImportError:
+            pass
+        return None
 
     def __sub__(self, other: "MemorySnapshot") -> "MemorySnapshot":
         if self.device_ != other.device_:
@@ -251,7 +284,11 @@ def memory_profiling(
     """
     gc.collect()
     torch.accelerator.empty_cache()
-    torch.accelerator.reset_peak_memory_stats(baseline_snapshot.device_)
+    try:
+        torch.accelerator.reset_peak_memory_stats(baseline_snapshot.device_)
+    except RuntimeError:
+        # CUDAPluggableAllocator (e.g., UVM) doesn't support this
+        pass
 
     result = MemoryProfilingResult(
         before_create=baseline_snapshot,

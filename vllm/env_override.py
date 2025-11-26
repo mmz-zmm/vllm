@@ -482,3 +482,24 @@ if is_torch_equal("2.9.0"):
 
     PythonWrapperCodegen.memory_plan_reuse = memory_plan_reuse_patched
     GraphLowering._update_scheduler = _update_scheduler_patched
+
+# Enable UVM (Unified Virtual Memory) allocator if requested
+# This MUST happen before any CUDA memory allocations
+# UVM allows memory oversubscription but with significant performance overhead
+if os.environ.get("VLLM_USE_UVM", "0").lower() in ("1", "true", "yes"):
+    try:
+        from vllm.device_allocator.uvm import enable_uvm_allocator
+        enable_prefetch = os.environ.get(
+            "VLLM_UVM_PREFETCH", "0"
+        ).lower() in ("1", "true", "yes")
+        verbose = os.environ.get(
+            "VLLM_UVM_VERBOSE", "0"
+        ).lower() in ("1", "true", "yes")
+        enable_uvm_allocator(enable_prefetch=enable_prefetch, verbose=verbose)
+        logger.warning(
+            "UVM allocator is enabled. This allows memory oversubscription "
+            "but has significant performance overhead. "
+            "NOT recommended for production use."
+        )
+    except Exception as e:
+        logger.error("Failed to enable UVM allocator: %s", e)

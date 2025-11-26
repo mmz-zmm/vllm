@@ -499,7 +499,7 @@ class Worker(WorkerBase):
                     suggested_util,
                 )
 
-        return int(self.available_kv_cache_memory_bytes)
+        return int(self.available_kv_cache_memory_bytes) # 128 * 1024 * 1024 *1024 #
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         """Get KV connector metadata from this worker if available."""
