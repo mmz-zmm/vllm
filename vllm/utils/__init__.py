@@ -57,7 +57,6 @@ STR_INVALID_VAL: str = "INVALID"
 def random_uuid() -> str:
     return str(uuid.uuid4().hex)
 
-
 def length_from_prompt_token_ids_or_embeds(
     prompt_token_ids: list[int] | None,
     prompt_embeds: torch.Tensor | None,
