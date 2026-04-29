@@ -4,6 +4,10 @@
  * This is a custom CUDA allocator that uses cudaMallocManaged
  * to enable Unified Virtual Memory (UVM) in vLLM.
  *
+ * It is intended to be used through torch.cuda.MemPool + use_mem_pool()
+ * so that UVM can be scoped to selected allocations (e.g. model weights
+ * and KV cache), instead of replacing PyTorch's global allocator.
+ *
  * UVM allows memory oversubscription - allocating more GPU memory
  * than physically available by using CPU memory as backing store.
  *
@@ -21,6 +25,8 @@
 
 extern "C" {
 
+void uvm_close_log(void);
+
 // Global memory statistics (using C++ std::atomic)
 static std::atomic<size_t> total_allocated{0};
 static std::atomic<size_t> peak_allocated{0};
@@ -36,6 +42,61 @@ static FILE* log_file = nullptr;
 static std::mutex log_mutex;
 static std::chrono::steady_clock::time_point start_time;
 static bool log_initialized = false;
+static bool close_log_registered = false;
+
+static void log_cuda_error(cudaError_t err, const char* op) {
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[vLLM UVM] %s failed: %s\n", op, cudaGetErrorString(err));
+    }
+}
+
+#define CUDA_CHECK_LOG(call, op_name) \
+    do { \
+        cudaError_t _err = (call); \
+        if (_err != cudaSuccess) { \
+            log_cuda_error(_err, (op_name)); \
+        } \
+    } while (0)
+
+static bool set_device_for_call(int device, int* previous_device, bool* changed) {
+    *previous_device = -1;
+    *changed = false;
+
+    if (device < 0) {
+        return true;
+    }
+
+    cudaError_t err = cudaGetDevice(previous_device);
+    if (err != cudaSuccess) {
+        log_cuda_error(err, "cudaGetDevice");
+        return false;
+    }
+
+    if (*previous_device != device) {
+        err = cudaSetDevice(device);
+        if (err != cudaSuccess) {
+            log_cuda_error(err, "cudaSetDevice");
+            return false;
+        }
+        *changed = true;
+    }
+
+    return true;
+}
+
+static void restore_device_after_call(int previous_device, bool changed) {
+    if (!changed) return;
+    CUDA_CHECK_LOG(cudaSetDevice(previous_device), "cudaSetDevice(restore)");
+}
+
+static void register_close_log_at_exit(void) {
+    if (close_log_registered) return;
+    if (atexit(uvm_close_log) != 0) {
+        fprintf(stderr, "[vLLM UVM] Warning: failed to register atexit log close hook\n");
+        return;
+    }
+    close_log_registered = true;
+}
 
 /**
  * Get current timestamp string
@@ -46,8 +107,13 @@ static void get_timestamp(char* buffer, size_t size) {
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         now.time_since_epoch()) % 1000;
 
-    struct tm* tm_info = localtime(&time_t_now);
-    size_t len = strftime(buffer, size, "%Y-%m-%d %H:%M:%S", tm_info);
+    struct tm tm_info;
+    if (localtime_r(&time_t_now, &tm_info) == nullptr) {
+        snprintf(buffer, size, "1970-01-01 00:00:00.000");
+        return;
+    }
+
+    size_t len = strftime(buffer, size, "%Y-%m-%d %H:%M:%S", &tm_info);
     snprintf(buffer + len, size - len, ".%03ld", (long)ms.count());
 }
 
@@ -69,6 +135,7 @@ static void init_log_file() {
     if (log_initialized) return;  // Double-check after acquiring lock
 
     start_time = std::chrono::steady_clock::now();
+    register_close_log_at_exit();
 
     // Check environment variable for log file path
     const char* log_path = getenv("VLLM_UVM_LOG_FILE");
@@ -183,7 +250,15 @@ void* uvm_malloc(ssize_t size, int device, cudaStream_t stream) {
     // Optionally prefetch to device
     // This can improve performance by proactively moving data to GPU
     if (enable_prefetch && device >= 0 && ptr != NULL) {
-        cudaMemPrefetchAsync(ptr, size, device, stream);
+        int previous_device = -1;
+        bool changed = false;
+        if (set_device_for_call(device, &previous_device, &changed)) {
+            CUDA_CHECK_LOG(
+                cudaMemPrefetchAsync(ptr, size, device, stream),
+                "cudaMemPrefetchAsync"
+            );
+            restore_device_after_call(previous_device, changed);
+        }
     }
 
     return ptr;
@@ -330,7 +405,15 @@ void uvm_set_log_file(const char* path) {
  */
 void uvm_prefetch(void* ptr, size_t size, int device, cudaStream_t stream) {
     if (ptr != NULL && size > 0) {
-        cudaMemPrefetchAsync(ptr, size, device, stream);
+        int previous_device = -1;
+        bool changed = false;
+        if (set_device_for_call(device, &previous_device, &changed)) {
+            CUDA_CHECK_LOG(
+                cudaMemPrefetchAsync(ptr, size, device, stream),
+                "cudaMemPrefetchAsync"
+            );
+            restore_device_after_call(previous_device, changed);
+        }
     }
 }
 
@@ -361,11 +444,13 @@ void uvm_advise(void* ptr, size_t size, int advice, int device) {
             return;
     }
 
-    cudaError_t err = cudaMemAdvise(ptr, size, cuda_advice, device);
-    if (err != cudaSuccess) {
-        fprintf(stderr, "[vLLM UVM] cudaMemAdvise failed: %s\n",
-                cudaGetErrorString(err));
+    int previous_device = -1;
+    bool changed = false;
+    if (!set_device_for_call(device, &previous_device, &changed)) {
+        return;
     }
+    CUDA_CHECK_LOG(cudaMemAdvise(ptr, size, cuda_advice, device), "cudaMemAdvise");
+    restore_device_after_call(previous_device, changed);
 }
 
 }  // extern "C"

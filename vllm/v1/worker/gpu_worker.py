@@ -204,7 +204,16 @@ class Worker(WorkerBase):
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if not self.vllm_config.model_config.enable_sleep_mode:
-            return nullcontext()
+            context = nullcontext()
+            try:
+                from vllm.device_allocator.uvm import UvmAllocator, is_uvm_enabled
+
+                # Scope UVM allocator to selected allocation regions.
+                if is_uvm_enabled() and tag == "kv_cache":
+                    context = UvmAllocator.get_instance().use_memory_pool(tag=tag)
+            except ImportError:
+                pass
+            return context
 
         from vllm.device_allocator.cumem import CuMemAllocator
 
@@ -328,10 +337,7 @@ class Worker(WorkerBase):
                 num_physical_experts - num_logical_experts
             )
 
-        with (
-            self._maybe_get_memory_pool_context(tag="weights"),
-            set_current_vllm_config(self.vllm_config),
-        ):
+        with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(load_dummy_weights=dummy_weights)
 
         if dummy_weights:
@@ -343,8 +349,8 @@ class Worker(WorkerBase):
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
 
-    def reload_weights(self, *args, **kwargs) -> None:
-        self.model_runner.reload_weights(*args, **kwargs)
+    def reload_weights(self) -> None:
+        self.model_runner.reload_weights()
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -564,7 +570,8 @@ class Worker(WorkerBase):
             with allocator.use_memory_pool(tag="kv_cache"):
                 self.model_runner.initialize_kv_cache(kv_cache_config)
         else:
-            self.model_runner.initialize_kv_cache(kv_cache_config)
+            with self._maybe_get_memory_pool_context(tag="kv_cache"):
+                self.model_runner.initialize_kv_cache(kv_cache_config)
 
         if self.model_config.enable_return_routed_experts:
             self.model_runner.init_routed_experts_capturer()
