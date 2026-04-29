@@ -36,8 +36,9 @@ Warning:
 
 import ctypes
 import os
+from dataclasses import dataclass
 from contextlib import contextmanager
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -47,7 +48,83 @@ logger = init_logger(__name__)
 
 # Global state
 _uvm_enabled = False
-_uvm_lib: Optional[ctypes.CDLL] = None
+
+
+@dataclass
+class UvmPoolData:
+    allocator: Any
+    mem_pool: Any
+
+
+class UvmAllocator:
+    """Singleton UVM allocator manager with scoped MemPool contexts."""
+
+    instance: "UvmAllocator | None" = None
+    default_tag: str = "default"
+
+    @staticmethod
+    def get_instance() -> "UvmAllocator":
+        assert UvmAllocator.instance is not None, (
+            "UVM allocator is not initialized. "
+            "Call enable_uvm_allocator() before using UvmAllocator."
+        )
+        return UvmAllocator.instance
+
+    def __init__(self, lib: ctypes.CDLL, lib_path: str):
+        self.lib = lib
+        self.lib_path = lib_path
+        self.current_tag: str = UvmAllocator.default_tag
+        self.pool_data_by_tag: dict[str, UvmPoolData] = {}
+
+    def configure(self, enable_prefetch: bool, verbose: bool) -> None:
+        self.lib.uvm_set_prefetch(1 if enable_prefetch else 0)
+        self.lib.uvm_set_verbose(1 if verbose else 0)
+
+    def _get_or_create_pool_data(self, tag: str) -> UvmPoolData:
+        data = self.pool_data_by_tag.get(tag)
+        if data is not None:
+            return data
+
+        allocator = torch.cuda.memory.CUDAPluggableAllocator(
+            self.lib_path, "uvm_malloc", "uvm_free"
+        )
+        mem_pool = torch.cuda.memory.MemPool(allocator._allocator)
+        data = UvmPoolData(allocator=allocator, mem_pool=mem_pool)
+        self.pool_data_by_tag[tag] = data
+        return data
+
+    @contextmanager
+    def use_memory_pool(self, tag: str | None = None):
+        if tag is None:
+            tag = UvmAllocator.default_tag
+        assert isinstance(tag, str)
+
+        old_tag = self.current_tag
+        self.current_tag = tag
+        data = self._get_or_create_pool_data(tag)
+        try:
+            with torch.cuda.memory.use_mem_pool(data.mem_pool):
+                yield
+        finally:
+            self.current_tag = old_tag
+
+    def get_stats(self) -> dict:
+        return {
+            "allocated_bytes": self.lib.uvm_get_allocated_bytes(),
+            "peak_bytes": self.lib.uvm_get_peak_allocated_bytes(),
+            "num_allocs": self.lib.uvm_get_num_allocs(),
+            "num_frees": self.lib.uvm_get_num_frees(),
+            "enabled": True,
+        }
+
+    def reset_peak_stats(self) -> None:
+        self.lib.uvm_reset_peak_stats()
+
+    def reset_all_stats(self) -> None:
+        self.lib.uvm_reset_all_stats()
+
+    def get_current_usage(self) -> int:
+        return int(self.lib.uvm_get_allocated_bytes())
 
 
 def find_uvm_allocator_library() -> Optional[str]:
@@ -152,9 +229,7 @@ def enable_uvm_allocator(
     verbose: bool = False,
 ) -> bool:
     """
-    Enable the UVM allocator for PyTorch CUDA operations.
-
-    This must be called before any CUDA memory allocations occur.
+    Prepare the UVM allocator and bind it to a dedicated CUDA MemPool.
 
     Args:
         enable_prefetch: If True, prefetch allocations to GPU after allocation.
@@ -167,7 +242,7 @@ def enable_uvm_allocator(
     Raises:
         RuntimeError: If UVM allocator library is not available.
     """
-    global _uvm_enabled, _uvm_lib
+    global _uvm_enabled
 
     if _uvm_enabled:
         logger.warning("UVM allocator is already enabled")
@@ -178,42 +253,21 @@ def enable_uvm_allocator(
         logger.warning("CUDA is not available, UVM allocator cannot be enabled")
         return False
 
-    # Load the library
-    _uvm_lib = load_uvm_library()
-
-    # Configure the allocator
-    _uvm_lib.uvm_set_prefetch(1 if enable_prefetch else 0)
-    _uvm_lib.uvm_set_verbose(1 if verbose else 0)
-
-    # Find library path for PyTorch pluggable allocator
+    # Load the library and resolve the .so path used by pluggable allocator.
+    lib = load_uvm_library()
     lib_path = find_uvm_allocator_library()
     if lib_path is None:
         raise RuntimeError("UVM allocator library not found")
 
     try:
-        # Create and enable the pluggable allocator
-        allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            lib_path, 'uvm_malloc', 'uvm_free'
-        )
-        torch.cuda.memory.change_current_allocator(allocator)
+        allocator = UvmAllocator(lib, lib_path)
+        allocator.configure(enable_prefetch=enable_prefetch, verbose=verbose)
+        # Initialize default pool eagerly so early allocations can enter UVM
+        # context without extra setup.
+        allocator._get_or_create_pool_data(UvmAllocator.default_tag)
+        UvmAllocator.instance = allocator
         _uvm_enabled = True
-        logger.info("UVM allocator enabled successfully")
-
-        # Pre-initialize cuBLAS after UVM is enabled
-        # This ensures cuBLAS workspace is allocated via UVM
-        # and won't fail later due to native memory exhaustion
-        try:
-            logger.info("Pre-initializing cuBLAS with UVM...")
-            a = torch.randn(512, 512, device='cuda', dtype=torch.bfloat16)
-            b = torch.randn(512, 512, device='cuda', dtype=torch.bfloat16)
-            _ = torch.matmul(a, b)
-            torch.cuda.synchronize()
-            del a, b
-            torch.cuda.empty_cache()
-            logger.info("cuBLAS pre-initialized successfully with UVM")
-        except Exception as e:
-            logger.warning("Failed to pre-initialize cuBLAS: %s", e)
-
+        logger.info("UVM allocator enabled successfully (MemPool mode)")
         return True
 
     except Exception as e:
@@ -224,6 +278,17 @@ def enable_uvm_allocator(
 def is_uvm_enabled() -> bool:
     """Check if UVM allocator is currently enabled."""
     return _uvm_enabled
+
+
+@contextmanager
+def use_uvm_memory_pool(tag: str | None = None):
+    """Use UVM allocator through a scoped CUDA MemPool context."""
+    if not _uvm_enabled:
+        yield
+        return
+
+    with UvmAllocator.get_instance().use_memory_pool(tag=tag):
+        yield
 
 
 def get_uvm_stats() -> dict:
@@ -237,7 +302,7 @@ def get_uvm_stats() -> dict:
         - num_allocs: Total number of allocations
         - num_frees: Total number of frees
     """
-    if not _uvm_enabled or _uvm_lib is None:
+    if not _uvm_enabled or UvmAllocator.instance is None:
         return {
             "allocated_bytes": 0,
             "peak_bytes": 0,
@@ -246,25 +311,19 @@ def get_uvm_stats() -> dict:
             "enabled": False,
         }
 
-    return {
-        "allocated_bytes": _uvm_lib.uvm_get_allocated_bytes(),
-        "peak_bytes": _uvm_lib.uvm_get_peak_allocated_bytes(),
-        "num_allocs": _uvm_lib.uvm_get_num_allocs(),
-        "num_frees": _uvm_lib.uvm_get_num_frees(),
-        "enabled": True,
-    }
+    return UvmAllocator.get_instance().get_stats()
 
 
 def reset_uvm_peak_stats() -> None:
     """Reset peak memory statistics to current allocation."""
-    if _uvm_lib is not None:
-        _uvm_lib.uvm_reset_peak_stats()
+    if UvmAllocator.instance is not None:
+        UvmAllocator.get_instance().reset_peak_stats()
 
 
 def reset_uvm_all_stats() -> None:
     """Reset all memory statistics."""
-    if _uvm_lib is not None:
-        _uvm_lib.uvm_reset_all_stats()
+    if UvmAllocator.instance is not None:
+        UvmAllocator.get_instance().reset_all_stats()
 
 
 def prefetch_to_device(tensor: torch.Tensor, device: int = 0) -> None:
@@ -285,18 +344,18 @@ def prefetch_to_device(tensor: torch.Tensor, device: int = 0) -> None:
         logger.warning("Cannot prefetch non-CUDA tensor")
         return
 
-    # Use cudaMemPrefetchAsync via the library
-    if _uvm_lib is not None:
-        import ctypes
-        ptr = tensor.data_ptr()
-        size = tensor.numel() * tensor.element_size()
-        stream = torch.cuda.current_stream().cuda_stream
-        _uvm_lib.uvm_prefetch(
-            ctypes.c_void_p(ptr),
-            ctypes.c_size_t(size),
-            ctypes.c_int(device),
-            ctypes.c_void_p(stream)
-        )
+    if UvmAllocator.instance is None:
+        return
+
+    ptr = tensor.data_ptr()
+    size = tensor.numel() * tensor.element_size()
+    stream = torch.cuda.current_stream().cuda_stream
+    UvmAllocator.get_instance().lib.uvm_prefetch(
+        ctypes.c_void_p(ptr),
+        ctypes.c_size_t(size),
+        ctypes.c_int(device),
+        ctypes.c_void_p(stream),
+    )
 
 
 def set_preferred_location(tensor: torch.Tensor, device: int) -> None:
@@ -307,7 +366,7 @@ def set_preferred_location(tensor: torch.Tensor, device: int) -> None:
         tensor: The tensor to configure
         device: Preferred device (-1 for CPU, >= 0 for GPU)
     """
-    if not _uvm_enabled or _uvm_lib is None:
+    if not _uvm_enabled or UvmAllocator.instance is None:
         return
 
     if not tensor.is_cuda:
@@ -315,11 +374,11 @@ def set_preferred_location(tensor: torch.Tensor, device: int) -> None:
 
     ptr = tensor.data_ptr()
     size = tensor.numel() * tensor.element_size()
-    _uvm_lib.uvm_advise(
+    UvmAllocator.get_instance().lib.uvm_advise(
         ctypes.c_void_p(ptr),
         ctypes.c_size_t(size),
         ctypes.c_int(2),  # cudaMemAdviseSetPreferredLocation
-        ctypes.c_int(device)
+        ctypes.c_int(device),
     )
 
 

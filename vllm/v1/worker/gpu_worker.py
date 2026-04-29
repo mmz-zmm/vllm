@@ -171,6 +171,14 @@ class Worker(WorkerBase):
             context = allocator.use_memory_pool(tag=tag)
         else:
             context = nullcontext()
+            try:
+                from vllm.device_allocator.uvm import UvmAllocator, is_uvm_enabled
+
+                # Scope UVM allocator to selected allocation regions.
+                if is_uvm_enabled() and tag in ("weights", "kv_cache"):
+                    context = UvmAllocator.get_instance().use_memory_pool(tag=tag)
+            except ImportError:
+                pass
         return context
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
@@ -276,7 +284,8 @@ class Worker(WorkerBase):
         self.model_runner.update_config(overrides)
 
     def reload_weights(self) -> None:
-        self.model_runner.reload_weights()
+        with self._maybe_get_memory_pool_context(tag="weights"):
+            self.model_runner.reload_weights()
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -414,7 +423,9 @@ class Worker(WorkerBase):
             allocator = CuMemAllocator.get_instance()
             context = allocator.use_memory_pool(tag="kv_cache")
         else:
-            context = nullcontext()
+            # In non-sleep mode, this may still use UVM MemPool when enabled.
+            context = self._maybe_get_memory_pool_context(tag="kv_cache")
+
         with context:
             self.model_runner.initialize_kv_cache(kv_cache_config)
 
