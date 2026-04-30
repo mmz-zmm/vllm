@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict
 from collections.abc import Iterable
@@ -82,6 +83,7 @@ class Scheduler(SchedulerInterface):
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
+        self._dynamic_max_num_running_reqs = self.max_num_running_reqs
         self.max_num_scheduled_tokens = self.scheduler_config.max_num_batched_tokens
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
@@ -185,6 +187,82 @@ class Scheduler(SchedulerInterface):
             dcp_world_size=self.dcp_world_size,
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+        self._setup_uvm_runtime_backpressure()
+
+    def _setup_uvm_runtime_backpressure(self) -> None:
+        self.uvm_runtime_backpressure = False
+        self.uvm_bp_high_watermark = 0.92
+        self.uvm_bp_low_watermark = 0.85
+        self.uvm_bp_min_seqs = 1
+
+        enabled = os.environ.get("VLLM_UVM_RUNTIME_BACKPRESSURE", "1").lower()
+        if enabled not in ("1", "true", "yes"):
+            return
+
+        uvm_mode = os.environ.get("VLLM_USE_UVM", "0").lower() in ("1", "true", "yes")
+        if not uvm_mode:
+            try:
+                from vllm.device_allocator.uvm import is_uvm_enabled
+
+                uvm_mode = is_uvm_enabled()
+            except ImportError:
+                uvm_mode = False
+        if not uvm_mode:
+            return
+
+        try:
+            self.uvm_bp_high_watermark = float(
+                os.environ.get("VLLM_UVM_BP_HIGH_WATERMARK", "0.92")
+            )
+            self.uvm_bp_low_watermark = float(
+                os.environ.get("VLLM_UVM_BP_LOW_WATERMARK", "0.85")
+            )
+            self.uvm_bp_min_seqs = max(
+                1, int(os.environ.get("VLLM_UVM_BP_MIN_MAX_NUM_SEQS", "1"))
+            )
+        except ValueError:
+            logger.warning(
+                "Invalid UVM runtime backpressure env values; using defaults."
+            )
+            self.uvm_bp_high_watermark = 0.92
+            self.uvm_bp_low_watermark = 0.85
+            self.uvm_bp_min_seqs = 1
+
+        if self.uvm_bp_low_watermark >= self.uvm_bp_high_watermark:
+            self.uvm_bp_low_watermark = min(self.uvm_bp_high_watermark - 0.02, 0.9)
+
+        self.uvm_runtime_backpressure = True
+        logger.info(
+            "UVM runtime backpressure enabled: high=%.2f low=%.2f min_seqs=%d",
+            self.uvm_bp_high_watermark,
+            self.uvm_bp_low_watermark,
+            self.uvm_bp_min_seqs,
+        )
+
+    def _update_uvm_runtime_limit(self) -> None:
+        if not self.uvm_runtime_backpressure:
+            return
+        usage = self.kv_cache_manager.usage
+        old_limit = self._dynamic_max_num_running_reqs
+
+        if usage >= self.uvm_bp_high_watermark:
+            self._dynamic_max_num_running_reqs = max(
+                self.uvm_bp_min_seqs,
+                self._dynamic_max_num_running_reqs - 1,
+            )
+        elif usage <= self.uvm_bp_low_watermark:
+            self._dynamic_max_num_running_reqs = min(
+                self.max_num_running_reqs,
+                self._dynamic_max_num_running_reqs + 1,
+            )
+
+        if self._dynamic_max_num_running_reqs != old_limit:
+            logger.debug(
+                "UVM backpressure adjusted running req limit %d -> %d (kv_usage=%.3f)",
+                old_limit,
+                self._dynamic_max_num_running_reqs,
+                usage,
+            )
 
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
@@ -197,6 +275,8 @@ class Scheduler(SchedulerInterface):
         # num_tokens_with_spec. This is general enough to cover
         # chunked prefills, prefix caching, speculative decoding,
         # and the "jump decoding" optimization in the future.
+
+        self._update_uvm_runtime_limit()
 
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
@@ -395,7 +475,7 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
             while self.waiting and token_budget > 0:
-                if len(self.running) == self.max_num_running_reqs:
+                if len(self.running) >= self._dynamic_max_num_running_reqs:
                     break
 
                 request = self.waiting.peek_request()

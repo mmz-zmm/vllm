@@ -304,11 +304,32 @@ class Worker(WorkerBase):
         try:
             from vllm.device_allocator.uvm import is_uvm_enabled
             if is_uvm_enabled():
-                import os
-                uvm_kv_size_gb = float(os.environ.get("VLLM_UVM_KV_CACHE_SIZE_GB", "6"))
+                uvm_kv_size_gb = float(
+                    os.environ.get("VLLM_UVM_KV_CACHE_SIZE_GB", "6")
+                )
+                workspace_guard_gb = float(
+                    os.environ.get("VLLM_UVM_WORKSPACE_GUARD_GB", "2")
+                )
                 uvm_kv_size_bytes = int(uvm_kv_size_gb * 1024 * 1024 * 1024)
-                print(f"UVM enabled: setting KV cache size to {uvm_kv_size_gb} GB")
-                return uvm_kv_size_bytes
+                workspace_guard_bytes = max(
+                    0, int(workspace_guard_gb * 1024 * 1024 * 1024)
+                )
+                effective_kv_bytes = max(0, uvm_kv_size_bytes - workspace_guard_bytes)
+                print(
+                    "UVM enabled: KV cache budget %.2f GB, workspace guard %.2f GB, "
+                    "effective KV %.2f GB"
+                    % (
+                        uvm_kv_size_gb,
+                        workspace_guard_gb,
+                        effective_kv_bytes / (1024**3),
+                    )
+                )
+                return effective_kv_bytes
+        except ValueError:
+            logger.warning(
+                "Invalid UVM KV budget env values; fallback to 6GB KV and 2GB guard."
+            )
+            return int((6 - 2) * 1024 * 1024 * 1024)
         except ImportError:
             pass
 
