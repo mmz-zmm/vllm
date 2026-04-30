@@ -36,6 +36,7 @@ from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     generate_scheduler_kv_cache_config,
+    get_max_concurrency_for_kv_cache_config,
     get_kv_cache_configs,
     get_request_block_hasher,
     init_none_hash,
@@ -109,6 +110,7 @@ class EngineCore:
         num_gpu_blocks, num_cpu_blocks, kv_cache_config = self._initialize_kv_caches(
             vllm_config
         )
+        self._maybe_apply_uvm_scheduler_limit(kv_cache_config)
 
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         vllm_config.cache_config.num_cpu_blocks = num_cpu_blocks
@@ -253,6 +255,72 @@ class EngineCore:
             scope="local",
         )
         return num_gpu_blocks, num_cpu_blocks, scheduler_kv_cache_config
+
+    def _maybe_apply_uvm_scheduler_limit(self, kv_cache_config: KVCacheConfig) -> None:
+        """Auto-cap max_num_seqs in UVM mode to protect device workspace."""
+        if len(kv_cache_config.kv_cache_groups) == 0:
+            return
+
+        auto_cap_env = os.environ.get("VLLM_UVM_AUTO_MAX_NUM_SEQS", "1").lower()
+        if auto_cap_env not in ("1", "true", "yes"):
+            return
+
+        is_uvm_enabled = False
+        try:
+            from vllm.device_allocator.uvm import is_uvm_enabled as _is_uvm_enabled
+
+            is_uvm_enabled = _is_uvm_enabled()
+        except ImportError:
+            # Fallback for environments where UVM module is unavailable.
+            is_uvm_enabled = (
+                os.environ.get("VLLM_USE_UVM", "0").lower() in ("1", "true", "yes")
+            )
+
+        if not is_uvm_enabled:
+            return
+
+        try:
+            safety_factor = float(os.environ.get("VLLM_UVM_SEQ_CAP_FACTOR", "0.70"))
+        except ValueError:
+            logger.warning(
+                "Invalid VLLM_UVM_SEQ_CAP_FACTOR=%r, using default 0.70.",
+                os.environ.get("VLLM_UVM_SEQ_CAP_FACTOR"),
+            )
+            safety_factor = 0.70
+        if safety_factor <= 0:
+            return
+
+        max_concurrency = get_max_concurrency_for_kv_cache_config(
+            self.vllm_config, kv_cache_config
+        )
+        if max_concurrency <= 0:
+            return
+
+        try:
+            min_cap = int(os.environ.get("VLLM_UVM_MIN_MAX_NUM_SEQS", "1"))
+        except ValueError:
+            logger.warning(
+                "Invalid VLLM_UVM_MIN_MAX_NUM_SEQS=%r, using default 1.",
+                os.environ.get("VLLM_UVM_MIN_MAX_NUM_SEQS"),
+            )
+            min_cap = 1
+        derived_cap = max(int(max_concurrency * safety_factor), min_cap)
+        old_max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+        new_max_num_seqs = min(old_max_num_seqs, derived_cap)
+
+        if new_max_num_seqs < old_max_num_seqs:
+            self.vllm_config.scheduler_config.max_num_seqs = new_max_num_seqs
+            logger.warning(
+                "UVM auto-cap enabled: max_num_seqs %d -> %d "
+                "(kv_max_concurrency=%.2f, factor=%.2f). "
+                "Override with --max-num-seqs <= %d or disable via "
+                "VLLM_UVM_AUTO_MAX_NUM_SEQS=0.",
+                old_max_num_seqs,
+                new_max_num_seqs,
+                max_concurrency,
+                safety_factor,
+                new_max_num_seqs,
+            )
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_executor.supported_tasks
