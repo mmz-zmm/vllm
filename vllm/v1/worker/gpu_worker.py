@@ -369,9 +369,34 @@ class Worker(WorkerBase):
             from vllm.device_allocator.uvm import is_uvm_enabled
             if is_uvm_enabled():
                 import os
-                uvm_kv_size_gb = float(os.environ.get("VLLM_UVM_KV_CACHE_SIZE_GB", "6"))
-                uvm_kv_size_bytes = int(uvm_kv_size_gb * 1024 * 1024 * 1024)
-                print(f"UVM enabled: setting KV cache size to {uvm_kv_size_gb} GB")
+                # Reserve GPU physical memory for cuBLAS/Triton kernel workspaces.
+                # NVIDIA driver >= 575 no longer auto-evicts managed pages, so
+                # kernel-internal cudaMalloc requests may stall indefinitely
+                # if GPU free memory drops too low. This reserve ensures kernel
+                # workspaces always have physical GPU memory available.
+                workspace_reserve_gb = float(
+                    os.environ.get("VLLM_UVM_WORKSPACE_RESERVE_GB", "2")
+                )
+                workspace_reserve_bytes = int(
+                    workspace_reserve_gb * GiB_bytes
+                )
+                logger.info(
+                    "UVM: reserving %.1f GB GPU device memory for kernel workspaces",
+                    workspace_reserve_gb,
+                )
+                self._uvm_workspace_reserve = torch.empty(
+                    workspace_reserve_bytes, device="cuda", dtype=torch.uint8
+                )
+
+                uvm_kv_size_gb = float(
+                    os.environ.get("VLLM_UVM_KV_CACHE_SIZE_GB", "6")
+                )
+                uvm_kv_size_bytes = int(uvm_kv_size_gb * GiB_bytes)
+                logger.info(
+                    "UVM: KV cache size set to %.1f GB (free: ~%.1f GB after reserve)",
+                    uvm_kv_size_gb,
+                    self.init_snapshot.free_memory / GiB_bytes,
+                )
                 return uvm_kv_size_bytes
         except ImportError:
             pass

@@ -76,9 +76,11 @@ class UvmAllocator:
         self.current_tag: str = UvmAllocator.default_tag
         self.pool_data_by_tag: dict[str, UvmPoolData] = {}
 
-    def configure(self, enable_prefetch: bool, verbose: bool) -> None:
+    def configure(self, enable_prefetch: bool, verbose: bool,
+                  cpu_preferred: bool = False) -> None:
         self.lib.uvm_set_prefetch(1 if enable_prefetch else 0)
         self.lib.uvm_set_verbose(1 if verbose else 0)
+        self.lib.uvm_set_cpu_preferred(1 if cpu_preferred else 0)
 
     def _get_or_create_pool_data(self, tag: str) -> UvmPoolData:
         data = self.pool_data_by_tag.get(tag)
@@ -221,12 +223,16 @@ def load_uvm_library() -> ctypes.CDLL:
     lib.uvm_set_verbose.restype = None
     lib.uvm_set_verbose.argtypes = [ctypes.c_int]
 
+    lib.uvm_set_cpu_preferred.restype = None
+    lib.uvm_set_cpu_preferred.argtypes = [ctypes.c_int]
+
     return lib
 
 
 def enable_uvm_allocator(
     enable_prefetch: bool = False,
     verbose: bool = False,
+    cpu_preferred: bool = False,
 ) -> bool:
     """
     Prepare the UVM allocator and bind it to a dedicated CUDA MemPool.
@@ -235,6 +241,10 @@ def enable_uvm_allocator(
         enable_prefetch: If True, prefetch allocations to GPU after allocation.
             This can improve performance but uses more GPU memory.
         verbose: If True, log large allocations to stderr.
+        cpu_preferred: If True, advise driver to keep managed pages on CPU.
+            Recommended on NVIDIA driver >= 575 to prevent GPU memory
+            exhaustion from non-evictable managed pages. Pages still
+            migrate to GPU on access via page faults.
 
     Returns:
         True if UVM was enabled successfully, False otherwise.
@@ -261,7 +271,8 @@ def enable_uvm_allocator(
 
     try:
         allocator = UvmAllocator(lib, lib_path)
-        allocator.configure(enable_prefetch=enable_prefetch, verbose=verbose)
+        allocator.configure(enable_prefetch=enable_prefetch, verbose=verbose,
+                            cpu_preferred=cpu_preferred)
         # Initialize default pool eagerly so early allocations can enter UVM
         # context without extra setup.
         allocator._get_or_create_pool_data(UvmAllocator.default_tag)
@@ -435,9 +446,13 @@ def maybe_enable_uvm_from_env() -> bool:
         verbose = os.environ.get(
             "VLLM_UVM_VERBOSE", "0"
         ).lower() in ("1", "true", "yes")
+        cpu_preferred = os.environ.get(
+            "VLLM_UVM_CPU_PREFERRED", "1"
+        ).lower() in ("1", "true", "yes")
 
         try:
-            enable_uvm_allocator(enable_prefetch=enable_prefetch, verbose=verbose)
+            enable_uvm_allocator(enable_prefetch=enable_prefetch, verbose=verbose,
+                                 cpu_preferred=cpu_preferred)
             return True
         except Exception as e:
             logger.error("Failed to enable UVM allocator from environment: %s", e)

@@ -36,6 +36,7 @@ static std::atomic<size_t> num_frees{0};
 // Configuration
 static int enable_prefetch = 0;  // Whether to prefetch to device after allocation
 static int verbose_logging = 0;  // Whether to log allocations
+static int cpu_preferred = 0;    // Whether to set preferred location to CPU
 
 // Log file handling
 static FILE* log_file = nullptr;
@@ -247,6 +248,30 @@ void* uvm_malloc(ssize_t size, int device, cudaStream_t stream) {
                 peak_allocated.load() / 1e9);
     }
 
+    // Set memory advice for UVM management
+    // - SetAccessedBy: establishes GPU mapping so the GPU can access these pages
+    // - SetPreferredLocation to CPU (if enabled): hints driver to keep pages on CPU
+    //   when GPU physical memory is tight; pages migrate to GPU on-demand.
+    // Set advice BEFORE prefetch so the driver knows the preferred location.
+    if (device >= 0 && ptr != NULL) {
+        int previous_device = -1;
+        bool changed = false;
+        if (set_device_for_call(device, &previous_device, &changed)) {
+            CUDA_CHECK_LOG(
+                cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, device),
+                "cudaMemAdvise(SetAccessedBy)"
+            );
+            if (cpu_preferred) {
+                CUDA_CHECK_LOG(
+                    cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation,
+                                  cudaCpuDeviceId),
+                    "cudaMemAdvise(SetPreferredLocation->CPU)"
+                );
+            }
+            restore_device_after_call(previous_device, changed);
+        }
+    }
+
     // Optionally prefetch to device
     // This can improve performance by proactively moving data to GPU
     if (enable_prefetch && device >= 0 && ptr != NULL) {
@@ -352,6 +377,22 @@ void uvm_set_prefetch(int enabled) {
  */
 void uvm_set_verbose(int enabled) {
     verbose_logging = enabled;
+}
+
+/**
+ * Enable/disable CPU-preferred location advice
+ *
+ * When enabled, cudaMemAdvise(SetPreferredLocation, CPU) is called
+ * on every allocation. This tells the driver that the preferred home
+ * for managed pages is CPU memory. Pages still migrate to GPU on
+ * access, but the driver is more willing to evict them back to CPU
+ * when GPU physical memory is tight.
+ *
+ * Recommended when using UVM for KV-cache offloading on drivers
+ * >= 575 that no longer auto-evict managed pages.
+ */
+void uvm_set_cpu_preferred(int enabled) {
+    cpu_preferred = enabled;
 }
 
 /**
