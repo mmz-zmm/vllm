@@ -267,6 +267,14 @@ void* uvm_malloc(ssize_t size, int device, cudaStream_t stream) {
                                   cudaCpuDeviceId),
                     "cudaMemAdvise(SetPreferredLocation->CPU)"
                 );
+                // Explicitly migrate pages to CPU so they don't consume GPU
+                // physical memory on drivers >= 575 that no longer auto-evict
+                // managed pages. Active KV-cache blocks will fault back to GPU
+                // on access; inactive blocks stay on CPU and free GPU memory.
+                CUDA_CHECK_LOG(
+                    cudaMemPrefetchAsync(ptr, size, cudaCpuDeviceId, stream),
+                    "cudaMemPrefetchAsync(CPU)"
+                );
             }
             restore_device_after_call(previous_device, changed);
         }
