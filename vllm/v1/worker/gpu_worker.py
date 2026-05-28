@@ -388,6 +388,20 @@ class Worker(WorkerBase):
                     workspace_reserve_bytes, device="cuda", dtype=torch.uint8
                 )
 
+                # Pre-initialize cuBLAS within the workspace reserve so its
+                # internal allocations (handles, workspace buffers) are carved
+                # from the reserved GPU memory before KV-cache blocks fill the
+                # remaining physical memory with managed pages.
+                try:
+                    a = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+                    b = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+                    _ = torch.matmul(a, b)
+                    torch.cuda.synchronize()
+                    del a, b
+                    logger.info("UVM: cuBLAS pre-initialized within workspace reserve")
+                except Exception as e:
+                    logger.warning("UVM: cuBLAS pre-init failed (non-fatal): %s", e)
+
                 uvm_kv_size_gb = float(
                     os.environ.get("VLLM_UVM_KV_CACHE_SIZE_GB", "6")
                 )
